@@ -364,12 +364,7 @@ async function seedIfNeeded() {
   }
 }
 
-function pushSchemaToDatabase() {
-  execSync('npm run prisma:push', {
-    cwd: process.cwd(),
-    stdio: 'inherit',
-  })
-}
+
 
 function generatePrismaClient() {
   execSync('npm run prisma:generate', {
@@ -380,7 +375,6 @@ function generatePrismaClient() {
 
 async function start() {
   try {
-    pushSchemaToDatabase()
     generatePrismaClient()
     await seedIfNeeded()
   } catch (error) {
