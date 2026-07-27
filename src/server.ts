@@ -2,7 +2,6 @@ import 'dotenv/config'
 import cors from 'cors'
 import express from 'express'
 import crypto from 'node:crypto'
-import { execSync } from 'node:child_process'
 import { PrismaClient } from '@prisma/client'
 
 const prisma = new PrismaClient()
@@ -178,8 +177,67 @@ async function requireAuth(request: AuthenticatedRequest, response: express.Resp
   return session
 }
 
+async function seedIfNeeded() {
+  const usersToSeed = [defaultUser, ...extraUsers]
+
+  for (const userSeed of usersToSeed) {
+    const existingUser = await prisma.user.findUnique({
+      where: { username: userSeed.username },
+    })
+
+    if (existingUser) {
+      continue
+    }
+
+    const passwordRecord = createPasswordRecord(userSeed.password)
+
+    await prisma.user.create({
+      data: {
+        username: userSeed.username,
+        passwordSalt: passwordRecord.passwordSalt,
+        passwordHash: passwordRecord.passwordHash,
+      },
+    })
+  }
+
+  const appointmentCount = await prisma.appointment.count()
+
+  if (appointmentCount === 0) {
+    await prisma.appointment.createMany({
+      data: seedAppointments,
+    })
+  }
+}
+
+// Roda o seed (apenas leitura + criação idempotente no banco) uma única vez
+// por instância da function, na primeira requisição que chegar.
+// Isso é seguro em serverless: não chama processos externos, só faz
+// consultas/inserções via Prisma Client, que já está gerado no build.
+let seedPromise: Promise<void> | null = null
+
+function ensureSeeded() {
+  if (!seedPromise) {
+    seedPromise = seedIfNeeded().catch((error) => {
+      seedPromise = null
+      throw error
+    })
+  }
+
+  return seedPromise
+}
+
 app.use(cors())
 app.use(express.json())
+
+app.use(async (_request, response, next) => {
+  try {
+    await ensureSeeded()
+    next()
+  } catch (error) {
+    console.error('Falha ao preparar o backend:', error)
+    response.status(500).json({ error: 'Falha ao preparar o backend.' })
+  }
+})
 
 app.get('/api/health', (_request, response) => {
   response.json({ ok: true })
@@ -332,62 +390,14 @@ app.delete('/api/appointments/:id', async (request, response) => {
   response.status(204).end()
 })
 
-async function seedIfNeeded() {
-  const usersToSeed = [defaultUser, ...extraUsers]
-
-  for (const userSeed of usersToSeed) {
-    const existingUser = await prisma.user.findUnique({
-      where: { username: userSeed.username },
-    })
-
-    if (existingUser) {
-      continue
-    }
-
-    const passwordRecord = createPasswordRecord(userSeed.password)
-
-    await prisma.user.create({
-      data: {
-        username: userSeed.username,
-        passwordSalt: passwordRecord.passwordSalt,
-        passwordHash: passwordRecord.passwordHash,
-      },
-    })
-  }
-
-  const appointmentCount = await prisma.appointment.count()
-
-  if (appointmentCount === 0) {
-    await prisma.appointment.createMany({
-      data: seedAppointments,
-    })
-  }
-}
-
-
-
-function generatePrismaClient() {
-  execSync('npm run prisma:generate', {
-    cwd: process.cwd(),
-    stdio: 'inherit',
-  })
-}
-
-async function start() {
-  try {
-    generatePrismaClient()
-    await seedIfNeeded()
-  } catch (error) {
-    console.error('Falha ao preparar o backend:', error)
-    throw error
-  }
-
+// Em ambiente local (npm run dev / node dist/server.js) o servidor sobe
+// normalmente escutando uma porta. Na Vercel, quem sobe o app é a
+// Serverless Function em api/index.ts — por isso o app.listen só roda
+// fora do ambiente da Vercel.
+if (!process.env.VERCEL) {
   app.listen(port, () => {
     console.log(`API da barbearia rodando em http://localhost:${port}`)
   })
 }
 
-start().catch((error) => {
-  console.error('Falha ao iniciar o backend:', error)
-  process.exit(1)
-})
+export default app
