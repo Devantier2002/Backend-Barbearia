@@ -81,7 +81,7 @@ function buildSessionCookie(token: string) {
     `${sessionCookieName}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    'SameSite=None; Secure',
     `Max-Age=${Math.floor(sessionLifetimeMs / 1000)}`,
   ]
  
