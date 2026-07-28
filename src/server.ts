@@ -77,18 +77,21 @@ function isSecureCookie() {
 }
  
 function buildSessionCookie(token: string) {
+  const expires = new Date(Date.now() + sessionLifetimeMs)
+
   const parts = [
     `${sessionCookieName}=${encodeURIComponent(token)}`,
     'Path=/',
     'HttpOnly',
-    'SameSite=None; Secure',
+    'SameSite=None',
+    `Expires=${expires.toUTCString()}`,
     `Max-Age=${Math.floor(sessionLifetimeMs / 1000)}`,
   ]
- 
+
   if (isSecureCookie()) {
     parts.push('Secure')
   }
- 
+
   return parts.join('; ')
 }
  
@@ -97,14 +100,14 @@ function buildClearedSessionCookie() {
     `${sessionCookieName}=`,
     'Path=/',
     'HttpOnly',
-    'SameSite=Lax',
+    'SameSite=None',
     'Max-Age=0',
   ]
- 
+
   if (isSecureCookie()) {
     parts.push('Secure')
   }
- 
+
   return parts.join('; ')
 }
  
