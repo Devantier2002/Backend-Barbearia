@@ -7,7 +7,10 @@
     "build": "prisma generate && tsc -p tsconfig.json",
     "start": "node dist/server.js",
     "prisma:generate": "prisma generate",
-    "prisma:push": "prisma db push"
+    "prisma:push": "prisma db push",
+    "user:set": "tsx src/set-user.ts",
+    "db:migrate-multi": "tsx src/migrate-multi-barber.ts",
+    "test": "node --test tests/api.test.mjs"
   },
   "dependencies": {
     "@prisma/client": "^6.12.0",

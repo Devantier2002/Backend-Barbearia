@@ -15,8 +15,10 @@ model Appointment {
   note      String
   done      Boolean  @default(false)
   createdAt DateTime @default(now())
+  userId    Int
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
 
-  @@index([date])
+  @@index([userId, date])
 }
 
 model User {
@@ -26,7 +28,8 @@ model User {
   passwordHash String
   createdAt    DateTime @default(now())
 
-  sessions Session[]
+  sessions     Session[]
+  appointments Appointment[]
 }
 
 model Session {
