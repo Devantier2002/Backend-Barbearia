@@ -313,3 +313,173 @@ describe('isolamento entre barbeiros', { skip: !USERNAME_2 && 'defina TEST_USERN
     await call(`/api/appointments/${created.json.id}`, { method: 'DELETE', cookie: cookieB })
   })
 })
+
+describe('status, edição e serviços', () => {
+  let cookie
+  let cookie2
+  const appointmentIds = []
+  const serviceIds = []
+
+  before(async () => {
+    cookie = (await login()).cookie
+    cookie2 = USERNAME_2 ? (await login(USERNAME_2, PASSWORD_2)).cookie : null
+    assert.ok(cookie)
+  })
+
+  after(async () => {
+    for (const id of appointmentIds) await call(`/api/appointments/${id}`, { method: 'DELETE', cookie })
+    for (const id of serviceIds) await call(`/api/services/${id}`, { method: 'DELETE', cookie })
+  })
+
+  const newService = async (name, priceCents = 4500, durationMin = 30, who = cookie) => {
+    const response = await call('/api/services', { method: 'POST', cookie: who, body: { name, priceCents, durationMin } })
+    if (response.status === 201) serviceIds.push(response.json.id)
+    return response
+  }
+
+  const newAppointment = async (body, who = cookie) => {
+    const response = await call('/api/appointments', {
+      method: 'POST',
+      cookie: who,
+      body: { date: TEST_DATE, time: '14:00', client: 'Cliente Teste', ...body },
+    })
+    if (response.status === 201) appointmentIds.push(response.json.id)
+    return response
+  }
+
+  it('novo agendamento começa "scheduled" e done=false', async () => {
+    const { status, json } = await newAppointment({})
+    assert.equal(status, 201)
+    assert.equal(json.status, 'scheduled')
+    assert.equal(json.done, false)
+    assert.equal(json.priceCents, null)
+  })
+
+  it('muda o status e mantém done em sincronia (done só no "done")', async () => {
+    const { json: created } = await newAppointment({})
+    const expected = { done: true, no_show: false, cancelled: false, scheduled: false }
+
+    for (const [status, done] of Object.entries(expected)) {
+      const response = await call(`/api/appointments/${created.id}`, { method: 'PATCH', cookie, body: { status } })
+      assert.equal(response.status, 200, status)
+      assert.equal(response.json.status, status)
+      assert.equal(response.json.done, done)
+    }
+  })
+
+  it('continua aceitando o campo antigo { done } (front em cache)', async () => {
+    const { json: created } = await newAppointment({})
+    const doneTrue = await call(`/api/appointments/${created.id}`, { method: 'PATCH', cookie, body: { done: true } })
+    assert.equal(doneTrue.json.status, 'done')
+    const doneFalse = await call(`/api/appointments/${created.id}`, { method: 'PATCH', cookie, body: { done: false } })
+    assert.equal(doneFalse.json.status, 'scheduled')
+  })
+
+  it('rejeita status inválido e PATCH vazio', async () => {
+    const { json: created } = await newAppointment({})
+    assert.equal((await call(`/api/appointments/${created.id}`, { method: 'PATCH', cookie, body: { status: 'pago' } })).status, 400)
+    assert.equal((await call(`/api/appointments/${created.id}`, { method: 'PATCH', cookie, body: {} })).status, 400)
+  })
+
+  it('edita cliente, data, horário, serviço e preço; só os campos enviados mudam', async () => {
+    const { json: created } = await newAppointment({ client: 'Antes', time: '09:00', note: 'Corte' })
+    const edited = await call(`/api/appointments/${created.id}`, {
+      method: 'PATCH',
+      cookie,
+      body: { client: '  Depois  ', time: '10:45', date: '2099-01-16', priceCents: 5000, durationMin: 45 },
+    })
+    assert.equal(edited.status, 200)
+    assert.deepEqual(
+      [edited.json.client, edited.json.time, edited.json.date, edited.json.priceCents, edited.json.durationMin, edited.json.note],
+      ['Depois', '10:45', '2099-01-16', 5000, 45, 'Corte'],
+    )
+  })
+
+  it('valida campos da edição (data, hora, preço, duração)', async () => {
+    const { json: created } = await newAppointment({})
+    const bad = [{ date: '2099-02-30' }, { time: '24:00' }, { priceCents: -1 }, { priceCents: 12.5 }, { durationMin: 2 }, { client: '  ' }]
+    for (const body of bad) {
+      assert.equal((await call(`/api/appointments/${created.id}`, { method: 'PATCH', cookie, body })).status, 400, JSON.stringify(body))
+    }
+  })
+
+  it('cria serviço, lista e rejeita nome repetido (409) e valores inválidos (400)', async () => {
+    const name = `Corte ${Date.now()}`
+    const created = await newService(name, 4500, 30)
+    assert.equal(created.status, 201)
+    assert.equal(created.json.priceCents, 4500)
+
+    const list = await call('/api/services', { cookie })
+    assert.ok(list.json.some((item) => item.id === created.json.id))
+
+    assert.equal((await newService(name)).status, 409)
+    assert.equal((await newService('Preço ruim', -5, 30)).status, 400)
+    assert.equal((await newService('Duração ruim', 1000, 1)).status, 400)
+    assert.equal((await newService('   ')).status, 400)
+  })
+
+  it('agendamento com serviço herda nome, preço e duração (preço congelado)', async () => {
+    const service = (await newService(`Barba ${Date.now()}`, 3000, 20)).json
+    const { json: appointment } = await newAppointment({ serviceId: service.id })
+    assert.equal(appointment.note, service.name)
+    assert.equal(appointment.priceCents, 3000)
+    assert.equal(appointment.durationMin, 20)
+    assert.equal(appointment.serviceId, service.id)
+
+    // Reajustar o preço do serviço não mexe no que já foi combinado.
+    await call(`/api/services/${service.id}`, { method: 'PATCH', cookie, body: { priceCents: 9900 } })
+    const month = await call(`/api/appointments?month=${TEST_MONTH}`, { cookie })
+    assert.equal(month.json.find((item) => item.id === appointment.id).priceCents, 3000)
+
+    // Preço informado na hora vale mais que o do catálogo.
+    const custom = (await newAppointment({ serviceId: service.id, priceCents: 2500 })).json
+    assert.equal(custom.priceCents, 2500)
+  })
+
+  it('excluir um serviço não apaga os agendamentos que o usavam', async () => {
+    const service = (await newService(`Temp ${Date.now()}`, 1000, 15)).json
+    const { json: appointment } = await newAppointment({ serviceId: service.id })
+    assert.equal((await call(`/api/services/${service.id}`, { method: 'DELETE', cookie })).status, 204)
+
+    const month = await call(`/api/appointments?month=${TEST_MONTH}`, { cookie })
+    const kept = month.json.find((item) => item.id === appointment.id)
+    assert.ok(kept, 'o agendamento deve continuar existindo')
+    assert.equal(kept.serviceId, null)
+    assert.equal(kept.priceCents, 1000)
+  })
+
+  it('serviço inexistente ou de outro barbeiro é recusado (400)', async () => {
+    assert.equal((await newAppointment({ serviceId: 999999 })).status, 400)
+
+    if (!cookie2) return
+    const foreign = (await newService(`Do B ${Date.now()}`, 1000, 20, cookie2)).json
+    assert.equal((await newAppointment({ serviceId: foreign.id })).status, 400)
+
+    const appointment = (await newAppointment({})).json
+    const patch = await call(`/api/appointments/${appointment.id}`, { method: 'PATCH', cookie, body: { serviceId: foreign.id } })
+    assert.equal(patch.status, 400)
+    await call(`/api/services/${foreign.id}`, { method: 'DELETE', cookie: cookie2 })
+  })
+
+  it('serviços são isolados entre barbeiros', async () => {
+    if (!cookie2) return
+    const mine = (await newService(`Meu ${Date.now()}`)).json
+    const listB = await call('/api/services', { cookie: cookie2 })
+    assert.ok(!listB.json.some((item) => item.id === mine.id))
+    assert.equal((await call(`/api/services/${mine.id}`, { method: 'PATCH', cookie: cookie2, body: { priceCents: 1 } })).status, 404)
+    assert.equal((await call(`/api/services/${mine.id}`, { method: 'DELETE', cookie: cookie2 })).status, 404)
+  })
+
+  it('exige login para serviços', async () => {
+    assert.equal((await call('/api/services')).status, 401)
+    assert.equal((await call('/api/services', { method: 'POST', body: { name: 'x', priceCents: 1, durationMin: 10 } })).status, 401)
+  })
+
+  it('limita a 50 serviços por barbeiro (409)', async () => {
+    const existing = (await call('/api/services', { cookie })).json.length
+    const stamp = Date.now()
+    let last
+    for (let i = existing; i < 51; i += 1) last = await newService(`Lote ${stamp}-${i}`, 100, 10)
+    assert.equal(last.status, 409)
+  })
+})

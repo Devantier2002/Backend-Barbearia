@@ -1,7 +1,7 @@
 import 'dotenv/config'
 import cors from 'cors'
 import express from 'express'
-import { PrismaClient } from '@prisma/client'
+import { Prisma, PrismaClient } from '@prisma/client'
 import {
   SESSION_COOKIE_NAME,
   SESSION_LIFETIME_MS,
@@ -14,7 +14,14 @@ import {
   isValidPassword,
   registerLoginFailure,
 } from './auth.js'
-import { isValidMonth, parseAppointmentBody, parseId } from './validation.js'
+import {
+  MAX_SERVICES_PER_USER,
+  isValidMonth,
+  parseAppointmentBody,
+  parseAppointmentPatch,
+  parseId,
+  parseServiceBody,
+} from './validation.js'
 
 const prisma = new PrismaClient()
 const app = express()
@@ -303,10 +310,16 @@ app.post('/api/auth/logout', async (request, response) => {
 // ───────── Rotas protegidas (exigem login) ─────────
 
 app.use('/api/appointments', requireAuth)
+app.use('/api/services', requireAuth)
 
-// Cada barbeiro só enxerga e altera os PRÓPRIOS agendamentos. Toda consulta abaixo
-// filtra por userId; um id de outro barbeiro simplesmente "não existe" (404).
+// Cada barbeiro só enxerga e altera os PRÓPRIOS dados. Toda consulta abaixo filtra
+// por userId; um id de outro barbeiro simplesmente "não existe" (404).
 const currentUserId = (request: express.Request) => (request as AuthenticatedRequest).user!.id
+
+const isUniqueViolation = (error: unknown) =>
+  error instanceof Prisma.PrismaClientKnownRequestError && error.code === 'P2002'
+
+// ── Agendamentos ──
 
 app.get('/api/appointments', async (request, response) => {
   const month = request.query.month
@@ -332,8 +345,30 @@ app.post('/api/appointments', async (request, response) => {
     return
   }
 
+  const userId = currentUserId(request)
+  const { serviceId, priceCents, durationMin, note, ...fields } = parsed.data
+
+  const service =
+    serviceId != null ? await prisma.service.findFirst({ where: { id: serviceId, userId } }) : null
+
+  if (serviceId != null && !service) {
+    response.status(400).json({ error: 'Serviço inválido.' })
+    return
+  }
+
+  // Preço e duração são "congelados" no agendamento: o que foi combinado fica registrado,
+  // mesmo que o serviço mude de preço depois.
   const appointment = await prisma.appointment.create({
-    data: { ...parsed.data, done: false, userId: currentUserId(request) },
+    data: {
+      ...fields,
+      note: note || service?.name || 'Atendimento',
+      serviceId: service?.id ?? null,
+      priceCents: priceCents ?? service?.priceCents ?? null,
+      durationMin: durationMin ?? service?.durationMin ?? null,
+      status: 'scheduled',
+      done: false,
+      userId,
+    },
   })
 
   response.status(201).json(appointment)
@@ -341,15 +376,37 @@ app.post('/api/appointments', async (request, response) => {
 
 app.patch('/api/appointments/:id', async (request, response) => {
   const id = parseId(request.params.id)
-  const done = (request.body as { done?: unknown } | undefined)?.done
 
-  if (id === null || typeof done !== 'boolean') {
-    response.status(400).json({ error: 'Informe um id válido e o campo done (true/false).' })
+  if (id === null) {
+    response.status(400).json({ error: 'Id inválido.' })
     return
   }
 
+  const parsed = parseAppointmentPatch(request.body)
+
+  if (!parsed.ok) {
+    response.status(400).json({ error: parsed.error })
+    return
+  }
+
+  const userId = currentUserId(request)
+  const patch = parsed.data
+
+  if (patch.serviceId != null) {
+    const service = await prisma.service.findFirst({ where: { id: patch.serviceId, userId } })
+
+    if (!service) {
+      response.status(400).json({ error: 'Serviço inválido.' })
+      return
+    }
+  }
+
   const appointment = await prisma.appointment
-    .update({ where: { id, userId: currentUserId(request) }, data: { done } })
+    .update({
+      where: { id, userId },
+      // `done` acompanha o status, para versões antigas do front continuarem funcionando.
+      data: { ...patch, ...(patch.status ? { done: patch.status === 'done' } : {}) },
+    })
     .catch(() => null)
 
   if (!appointment) {
@@ -374,6 +431,98 @@ app.delete('/api/appointments/:id', async (request, response) => {
 
   if (!result) {
     response.status(404).json({ error: 'Agendamento não encontrado.' })
+    return
+  }
+
+  response.status(204).end()
+})
+
+// ── Serviços (catálogo de cada barbeiro: nome, preço, duração) ──
+
+app.get('/api/services', async (request, response) => {
+  const services = await prisma.service.findMany({
+    where: { userId: currentUserId(request) },
+    orderBy: [{ name: 'asc' }, { id: 'asc' }],
+  })
+
+  response.json(services)
+})
+
+app.post('/api/services', async (request, response) => {
+  const parsed = parseServiceBody(request.body, false)
+
+  if (!parsed.ok) {
+    response.status(400).json({ error: parsed.error })
+    return
+  }
+
+  const userId = currentUserId(request)
+
+  if ((await prisma.service.count({ where: { userId } })) >= MAX_SERVICES_PER_USER) {
+    response.status(409).json({ error: `Limite de ${MAX_SERVICES_PER_USER} serviços atingido.` })
+    return
+  }
+
+  try {
+    const service = await prisma.service.create({ data: { ...parsed.data, userId } })
+    response.status(201).json(service)
+  } catch (error) {
+    if (!isUniqueViolation(error)) throw error
+    response.status(409).json({ error: 'Já existe um serviço com esse nome.' })
+  }
+})
+
+app.patch('/api/services/:id', async (request, response) => {
+  const id = parseId(request.params.id)
+
+  if (id === null) {
+    response.status(400).json({ error: 'Id inválido.' })
+    return
+  }
+
+  const parsed = parseServiceBody(request.body, true)
+
+  if (!parsed.ok) {
+    response.status(400).json({ error: parsed.error })
+    return
+  }
+
+  try {
+    // Mudar o preço aqui NÃO altera agendamentos antigos (eles guardam o valor da época).
+    const service = await prisma.service
+      .update({ where: { id, userId: currentUserId(request) }, data: parsed.data })
+      .catch((error) => {
+        if (isUniqueViolation(error)) throw error
+        return null
+      })
+
+    if (!service) {
+      response.status(404).json({ error: 'Serviço não encontrado.' })
+      return
+    }
+
+    response.json(service)
+  } catch (error) {
+    if (!isUniqueViolation(error)) throw error
+    response.status(409).json({ error: 'Já existe um serviço com esse nome.' })
+  }
+})
+
+app.delete('/api/services/:id', async (request, response) => {
+  const id = parseId(request.params.id)
+
+  if (id === null) {
+    response.status(400).json({ error: 'Id inválido.' })
+    return
+  }
+
+  // Agendamentos que usavam o serviço continuam existindo (serviceId vira nulo).
+  const result = await prisma.service
+    .delete({ where: { id, userId: currentUserId(request) } })
+    .catch(() => null)
+
+  if (!result) {
+    response.status(404).json({ error: 'Serviço não encontrado.' })
     return
   }
 

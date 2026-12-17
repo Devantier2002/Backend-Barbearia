@@ -17,7 +17,10 @@ npm run dev
 
 Públicas: `GET /api/health`, `POST /api/auth/login`, `GET /api/auth/session`, `POST /api/auth/logout`.
 
-Exigem login (cookie de sessão): `GET|POST /api/appointments`, `PATCH|DELETE /api/appointments/:id`. Cada barbeiro só enxerga e altera os **próprios** agendamentos; o id de outro barbeiro responde 404.
+Exigem login (cookie de sessão): `GET|POST /api/appointments`, `PATCH|DELETE /api/appointments/:id`, `GET|POST /api/services`, `PATCH|DELETE /api/services/:id`.
+
+- Agendamento: `status` (`scheduled`, `done`, `no_show`, `cancelled`), `priceCents`, `durationMin` e `serviceId` opcionais. O `PATCH` aceita edição parcial (cliente, data, hora, observação, serviço, preço, duração, status). O campo antigo `done` continua sendo devolvido (verdadeiro só quando `status = done`).
+- Serviço (catálogo do barbeiro): `name`, `priceCents`, `durationMin`; até 50 por barbeiro, nome único. O preço e a duração são copiados para o agendamento na hora da criação, então mudar o preço depois não altera o histórico; excluir um serviço mantém os agendamentos antigos. Cada barbeiro só enxerga e altera os **próprios** agendamentos; o id de outro barbeiro responde 404.
 
 ## Vários barbeiros
 
@@ -33,6 +36,10 @@ npm run db:migrate-multi -- barbeiro --confirm  # aplica, numa transação
 ```
 
 Depois publique o código novo. Em banco novo (vazio) basta `npm run prisma:push`.
+
+### Migração da agenda completa (status, preço e serviços)
+
+Rode `prisma/sql/002-agenda-completa.sql` uma vez no banco (no Neon: SQL Editor). O script só adiciona colunas e a tabela `Service` e marca como `done` o que já estava concluído; o código antigo continua funcionando com o banco migrado. Faça isso **antes** de publicar a nova versão do backend.
 
 ### Banco no Neon
 

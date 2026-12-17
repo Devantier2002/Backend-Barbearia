@@ -13,12 +13,34 @@ model Appointment {
   client    String
   time      String
   note      String
+  // Mantido por compatibilidade com versões antigas do front: sempre igual a (status == "done").
   done      Boolean  @default(false)
+  // scheduled | done | no_show | cancelled
+  status      String   @default("scheduled")
+  // Valores "congelados" no momento do agendamento: mudar o preço do serviço depois não reescreve o histórico.
+  priceCents  Int?
+  durationMin Int?
   createdAt DateTime @default(now())
   userId    Int
   user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  serviceId Int?
+  service   Service? @relation(fields: [serviceId], references: [id], onDelete: SetNull)
 
   @@index([userId, date])
+}
+
+model Service {
+  id          Int      @id @default(autoincrement())
+  name        String
+  priceCents  Int
+  durationMin Int
+  createdAt   DateTime @default(now())
+  userId      Int
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  appointments Appointment[]
+
+  @@unique([userId, name])
 }
 
 model User {
@@ -30,6 +52,7 @@ model User {
 
   sessions     Session[]
   appointments Appointment[]
+  services     Service[]
 }
 
 model Session {
